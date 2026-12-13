@@ -112,7 +112,7 @@ These still open a new tab:
 
 That last failure puts the agent back on the previous account, in the same write as its continuation record, and opens today's continuation tab.
 
-On 2026-11-15, upstream continued one conversation from member A to member B of the same workspace on macOS 27.0.1 with Codex 0.167.0. Accounts in different workspaces aren't verified: Codex encrypts a thread's reasoning per organization, so such a resume may fail on its first turn. When it does, the agent goes back and the new tab opens as above, and ZeroSub doesn't try that agent in the same conversation again until one of its turns completes.
+On 2026-11-15, upstream continued one conversation from member A to member B of the same workspace on macOS 27.0.1 with Codex 0.167.0. On 2026-12-13 this fork moved a long-running Codex conversation from one personal ChatGPT Plus account to another (two workspaces) on Linux with Paseo 0.21.1, and it carried on in the same conversation. Codex encrypts a thread's reasoning per organization, so a resume between other kinds of accounts may still fail on its first turn. When it does, the agent goes back and the new tab opens as above, and ZeroSub doesn't try that agent in the same conversation again until one of its turns completes.
 
 ### Share MCP sign-ins between Claude accounts (optional)
 
