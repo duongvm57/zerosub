@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { LoginMethod, ResetOffer, Usage, UsageWindow } from "../shared/model";
+import type { Credits, LoginMethod, ResetOffer, Usage, UsageWindow } from "../shared/model";
 import {
   ProgressEmitter,
   spawnEnv,
@@ -11,8 +11,9 @@ import {
   type RedeemReply,
 } from "./adapter";
 import { providerCommand } from "./binaries";
+import { AZURE_KEY_ENV, azureIdentity, isAzureHome, readAzureAccount, syncAzureConfig } from "./azure";
 import { codexSqliteHome, prepareCodexHome } from "./homes";
-import { detectCodexLimit, detectCodexResumeFailure, detectCodexSignOut } from "./limits";
+import { detectCodexLimit, detectCodexSignOut } from "./limits";
 import { run } from "./process";
 import { sendQuotaPing } from "./ping";
 
@@ -21,10 +22,17 @@ const CLIENT_NAME = "codex_cli_rs";
 
 type Json = Record<string, unknown>;
 
+const MAX_FRAME_BYTES = 1024 * 1024;
+/** Its steps time out one by one, so without this a stuck read could keep its callers waiting ~150 s. */
+const READ_DEADLINE_MS = 60_000;
+
 /** Newline-delimited JSON-RPC with `codex app-server` (no `jsonrpc` field on the wire). */
 class AppServer {
   private nextId = 1;
   private buffer = "";
+  /** Dropping the rest of a message over the limit, up to its newline. */
+  private skipping = false;
+  private warnedOversized = false;
   private stderr = "";
   private closed = false;
   private ending = false;
@@ -34,9 +42,12 @@ class AppServer {
 
   private constructor(private readonly child: ChildProcessWithoutNullStreams) {
     child.stdin.on("error", () => undefined);
-    child.stdout.on("data", (chunk: Buffer) => this.receive(chunk.toString("utf8")));
-    child.stderr.on("data", (chunk: Buffer) => {
-      this.stderr = (this.stderr + chunk.toString("utf8")).slice(-4_000);
+    // Decoding the stream, not each chunk, keeps a character split across two chunks whole.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => this.receive(text));
+    child.stderr.on("data", (text: string) => {
+      this.stderr = (this.stderr + text).slice(-4_000);
     });
     this.exited = new Promise((resolve) => {
       const finish = (error?: Error) => {
@@ -51,14 +62,17 @@ class AppServer {
     });
   }
 
-  static async open(env: NodeJS.ProcessEnv): Promise<AppServer> {
+  static async open(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<AppServer> {
     const { command, prefix } = await providerCommand("codex");
+    signal?.throwIfAborted();
     const child = spawn(command, [...prefix, "app-server"], { env, stdio: ["pipe", "pipe", "pipe"] });
     const server = new AppServer(child);
+    // Stops the session wherever it is, even while it is still starting.
+    signal?.addEventListener("abort", () => server.close(), { once: true });
     try {
       await server.request(
         "initialize",
-        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.2.1" }, capabilities: { experimentalApi: false } },
+        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.35.0" }, capabilities: { experimentalApi: false } },
         60_000,
       );
       server.send({ method: "initialized" });
@@ -114,13 +128,25 @@ class AppServer {
   }
 
   private receive(text: string): void {
-    this.buffer += text;
+    if (this.closed || this.ending) return;
+    let rest = text;
+    if (this.skipping) {
+      const end = rest.indexOf("\n");
+      if (end < 0) return;
+      this.skipping = false;
+      rest = rest.slice(end + 1);
+    }
+    this.buffer += rest;
     let newline = this.buffer.indexOf("\n");
     while (newline >= 0) {
-      const line = this.buffer.slice(0, newline).trim();
+      const line = this.buffer.slice(0, newline);
       this.buffer = this.buffer.slice(newline + 1);
       newline = this.buffer.indexOf("\n");
-      if (!line) continue;
+      if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
+        this.skipOversized();
+        continue;
+      }
+      if (!line.trim()) continue;
       let message: Json;
       try {
         message = JSON.parse(line) as Json;
@@ -129,6 +155,19 @@ class AppServer {
       }
       this.dispatch(message);
     }
+    // A message still arriving can't be kept past the limit either: drop it and skip to its newline.
+    if (Buffer.byteLength(this.buffer, "utf8") > MAX_FRAME_BYTES) {
+      this.buffer = "";
+      this.skipping = true;
+      this.skipOversized();
+    }
+  }
+
+  /** Only that message is lost; the session and every other request carry on. */
+  private skipOversized(): void {
+    if (this.warnedOversized) return;
+    this.warnedOversized = true;
+    console.warn("[ZeroSub] skipped a Codex message over the 1 MiB limit");
   }
 
   private dispatch(message: Json): void {
@@ -160,17 +199,31 @@ interface Snapshot {
 
 export class CodexAdapter implements FamilyAdapter {
   readonly family = "codex" as const;
-  /** Codex reloads the same rollout from the shared session/SQLite store under the selected home. */
-  readonly portable = true;
+  /** ChatGPT accounts can't decrypt each other's reasoning, so threads stay on their account. */
+  readonly portable = false;
   readonly usageSpacingMs = 20_000;
-  private readonly snapshots = new Map<string, { at: number; value: Promise<Snapshot> }>();
+  private readonly snapshots = new Map<string, { at: number; pending: boolean; value: Promise<Snapshot> }>();
 
   async env(home: string | null): Promise<EnvPatch> {
     if (!home) return { CODEX_HOME: null, CODEX_SQLITE_HOME: null };
+    if (isAzureHome(home)) return this.azureEnv(home);
     const patch: EnvPatch = { CODEX_HOME: home };
     // Share thread metadata with the main home so every account sees the same threads.
     const sqlite = await codexSqliteHome();
     patch.CODEX_SQLITE_HOME = sqlite;
+    if (process.env.CODEX_ACCESS_TOKEN) patch.CODEX_ACCESS_TOKEN = "";
+    return patch;
+  }
+
+  /**
+   * An Azure OpenAI account's session: its home (whose `config.toml` selects ZeroSub's Azure provider,
+   * remade now if the shared one changed) and the key in the variable that provider reads. Throws when
+   * the key can't be read, so the session isn't opened on Azure without it.
+   */
+  private async azureEnv(home: string): Promise<EnvPatch> {
+    const { key } = await readAzureAccount(home);
+    await syncAzureConfig(home);
+    const patch: EnvPatch = { CODEX_HOME: home, CODEX_SQLITE_HOME: await codexSqliteHome(), [AZURE_KEY_ENV]: key };
     if (process.env.CODEX_ACCESS_TOKEN) patch.CODEX_ACCESS_TOKEN = "";
     return patch;
   }
@@ -182,23 +235,32 @@ export class CodexAdapter implements FamilyAdapter {
     return { ok: false, detail: (result.stderr || result.stdout).trim().split("\n")[0] || `${command} not found` };
   }
 
-  prepareHome(home: string): Promise<void> {
-    return prepareCodexHome(home);
-  }
-
   async ping(home: string | null, model: string): Promise<void> {
     try {
-      await sendQuotaPing(this.family, spawnEnv(await this.env(home)), model);
+      await sendQuotaPing(this.family, spawnEnv(await this.env(home), "codex"), model);
     } finally {
       this.snapshots.delete(home ?? "");
     }
   }
 
+  prepareHome(home: string, wanted?: () => Promise<boolean>): Promise<void> {
+    return prepareCodexHome(home, false, wanted);
+  }
+
   async identity(home: string | null): Promise<Identity> {
+    if (isAzureHome(home)) {
+      // Nothing signs in: the key is checked when it's saved, and a refused one is learned from a turn.
+      const { endpoint, key } = await readAzureAccount(home);
+      return { signedIn: true, email: null, plan: "Azure OpenAI", organization: null, identity: azureIdentity(endpoint, key) };
+    }
     return (await this.snapshot(home)).identity;
   }
 
   async usage(home: string | null): Promise<Usage> {
+    if (isAzureHome(home)) {
+      // No plan windows: its tokens are counted per turn instead (see Service.countAzureTurn).
+      return { fetchedAt: new Date().toISOString(), windows: [], error: null, cached: false, resets: null, credits: null };
+    }
     return (await this.snapshot(home, true)).usage;
   }
 
@@ -206,15 +268,39 @@ export class CodexAdapter implements FamilyAdapter {
   private snapshot(home: string | null, fresh = false): Promise<Snapshot> {
     const key = home ?? "";
     const cached = this.snapshots.get(key);
-    if (cached && Date.now() - cached.at < (fresh ? 5_000 : 15_000)) return cached.value;
-    const value = this.readSnapshot(home);
-    this.snapshots.set(key, { at: Date.now(), value });
-    value.catch(() => this.snapshots.delete(key));
+    if (cached && (cached.pending || Date.now() - cached.at < (fresh ? 5_000 : 15_000))) return cached.value;
+    const value = this.readWithDeadline(home).finally(() => {
+      const current = this.snapshots.get(key);
+      if (current?.value === value) {
+        current.pending = false;
+        current.at = Date.now();
+      }
+    });
+    this.snapshots.set(key, { at: Date.now(), pending: true, value });
+    value.catch(() => {
+      if (this.snapshots.get(key)?.value === value) this.snapshots.delete(key);
+    });
     return value;
   }
 
-  private async readSnapshot(home: string | null): Promise<Snapshot> {
-    const server = await AppServer.open(spawnEnv(await this.env(home)));
+  /** Everyone waiting shares this read, so when it runs out of time they all get the error and the app server stops. */
+  private readWithDeadline(home: string | null): Promise<Snapshot> {
+    const deadline = new AbortController();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const error = new Error(`Codex did not answer within ${READ_DEADLINE_MS / 1000} s`);
+        deadline.abort(error);
+        reject(error);
+      }, READ_DEADLINE_MS);
+      timer.unref();
+      this.readSnapshot(home, deadline.signal)
+        .then(resolve, reject)
+        .finally(() => clearTimeout(timer));
+    });
+  }
+
+  private async readSnapshot(home: string | null, signal: AbortSignal): Promise<Snapshot> {
+    const server = await AppServer.open(spawnEnv(await this.env(home), "codex"), signal);
     try {
       const account = ((await server.request("account/read", {})) ?? {}) as Json;
       const details = account.account as { type?: unknown; email?: unknown; planType?: unknown } | null;
@@ -229,6 +315,7 @@ export class CodexAdapter implements FamilyAdapter {
             error: signedIn ? "Signed in with an API key, not a ChatGPT plan." : "Not signed in.",
             cached: false,
             resets: null,
+            credits: null,
           },
         };
       }
@@ -249,9 +336,10 @@ export class CodexAdapter implements FamilyAdapter {
           error: null,
           cached: false,
           resets: parseResetCredits(limits.rateLimitResetCredits),
+          credits: parseCredits(limits.rateLimits),
         };
       } catch (error) {
-        usage = { fetchedAt, windows: [], error: error instanceof Error ? error.message : String(error), cached: false, resets: null };
+        usage = { fetchedAt, windows: [], error: error instanceof Error ? error.message : String(error), cached: false, resets: null, credits: null };
       }
       return {
         identity: {
@@ -259,9 +347,11 @@ export class CodexAdapter implements FamilyAdapter {
           email,
           plan,
           organization: null,
-          // The ChatGPT account (workspace) ID tells a personal plan from a Team workspace on the same
-          // email; without it, fall back to email plus plan so those two still stay distinct.
-          identity: accountId ? `chatgpt|${accountId}` : email ? `chatgpt-email|${email.toLowerCase()}|${plan ?? "unknown"}` : null,
+          // A workspace can have several members. Include the email returned by account/read so
+          // each member is distinct while one email's personal and Team workspaces stay separate.
+          identity: accountId
+            ? `chatgpt|${accountId}${email?.trim() ? `|${email.trim().toLowerCase()}` : ""}`
+            : email ? `chatgpt-email|${email.trim().toLowerCase()}|${plan ?? "unknown"}` : null,
         },
         usage,
       };
@@ -271,14 +361,17 @@ export class CodexAdapter implements FamilyAdapter {
   }
 
   async login(home: string | null, method: LoginMethod): Promise<LoginHandle> {
+    if (isAzureHome(home)) throw new Error("Azure OpenAI accounts use an API key: change it from the account's card.");
     this.snapshots.delete(home ?? "");
-    const server = await AppServer.open(spawnEnv(await this.env(home)));
+    const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
     return new CodexLogin(server, method, () => this.snapshots.delete(home ?? ""));
   }
 
   async logout(home: string): Promise<void> {
+    // Nothing is signed in: deleting the home (and its azure.json) is all removing it takes.
+    if (isAzureHome(home)) return;
     this.snapshots.delete(home);
-    const server = await AppServer.open(spawnEnv(await this.env(home)));
+    const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
     try {
       await server.request("account/logout");
     } finally {
@@ -291,8 +384,9 @@ export class CodexAdapter implements FamilyAdapter {
    * credit while nothing is used up (`nothingToReset`), so automatic use needs no extra check.
    */
   async redeemReset(home: string | null): Promise<RedeemReply> {
+    if (isAzureHome(home)) return { outcome: "none", message: "Azure OpenAI accounts have no banked resets.", left: 0 };
     this.snapshots.delete(home ?? "");
-    const server = await AppServer.open(spawnEnv(await this.env(home)));
+    const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
     try {
       // One idempotency key per attempt, so a retried request can never spend a second credit.
       const reply = (await server.request(
@@ -317,7 +411,6 @@ export class CodexAdapter implements FamilyAdapter {
 
   detectLimit = detectCodexLimit;
   detectSignOut = detectCodexSignOut;
-  detectResumeFailure = detectCodexResumeFailure;
 }
 
 class CodexLogin extends ProgressEmitter implements LoginHandle {
@@ -393,9 +486,13 @@ function friendlyCodexError(message: string | null): string {
   return message;
 }
 
+/** How long a ChatGPT plan's two windows are, in minutes, as Codex reports them in `windowDurationMins`. */
+export const FIVE_HOUR_MINUTES = 300;
+export const WEEK_MINUTES = 10_080;
+
 function windowLabel(minutes: number | null): string {
   if (!minutes) return "Usage";
-  if (minutes === 10_080) return "Weekly";
+  if (minutes === WEEK_MINUTES) return "Weekly";
   if (minutes % 1_440 === 0) return `${minutes / 1_440}-day`;
   if (minutes % 60 === 0) return `${minutes / 60}-hour`;
   return `${minutes}-minute`;
@@ -414,9 +511,28 @@ export function parseRateLimits(snapshot: unknown): UsageWindow[] {
       label: windowLabel(minutes),
       usedPercent: window.usedPercent,
       resetsAt: typeof window.resetsAt === "number" ? new Date(window.resetsAt * 1000).toISOString() : null,
+      minutes,
     });
   }
   return windows;
+}
+
+/**
+ * Prepaid ChatGPT credits, from `rateLimits.credits` (`balance` is a decimal string on the wire).
+ * Codex bills them once the plan's windows are used up, so `null` means there are none to fall back on,
+ * as does a balance at or below zero.
+ */
+export function parseCredits(snapshot: unknown): Credits | null {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const record = snapshot as Json;
+  if (record.spendControlReached === true) return null;
+  const credits = record.credits as { hasCredits?: unknown; unlimited?: unknown; balance?: unknown } | null;
+  if (!credits || typeof credits !== "object") return null;
+  const unlimited = credits.unlimited === true;
+  if (!unlimited && credits.hasCredits !== true) return null;
+  const balance = typeof credits.balance === "string" || typeof credits.balance === "number" ? Number(credits.balance) : Number.NaN;
+  if (!unlimited && balance <= 0) return null;
+  return { balance: Number.isFinite(balance) ? balance : null, unlimited };
 }
 
 /** Banked reset credits, from `rateLimitResetCredits` (`availableCount` is a JSON number on the wire). */

@@ -4,10 +4,10 @@ import {
   detectClaudeLimit,
   detectClaudeSignOut,
   detectCodexLimit,
-  detectCodexResumeFailure,
   detectCodexSignOut,
   parseClaudeReset,
   parseCodexReset,
+  turnRows,
 } from "./limits";
 
 const completed = { kind: "completed" } as const;
@@ -31,6 +31,40 @@ describe("detectClaudeLimit", () => {
     );
     expect(hit?.message).toBe("You've hit your session limit · resets 3pm (Asia/Kolkata)");
     expect(hit?.resetsAt).toBe("2026-09-23T09:30:00.000Z");
+  });
+
+  it("recognises the 5-hour limit, as Claude Code 2.1.312 and later call the session limit", () => {
+    for (const apostrophe of ["'", "’"]) {
+      const notice = `You${apostrophe}ve hit your 5-hour limit · resets 7pm (America/Sao_Paulo)`;
+      const hit = detectClaudeLimit({ outcome: completed, timeline: turn("Working on it.", notice) }, NOW);
+      // 7pm in São Paulo (UTC-3), whatever the daemon's own zone.
+      expect(hit).toEqual({ message: notice, kind: "window", resetsAt: "2026-09-23T22:00:00.000Z", scope: null });
+    }
+    const saved = detectClaudeLimit(
+      { outcome: completed, timeline: turn("You've hit your 5-hour limit · resets 3pm (Asia/Kolkata) · progress saved") },
+      NOW,
+    );
+    expect(saved).toMatchObject({ kind: "window", resetsAt: "2026-09-23T09:30:00.000Z" });
+  });
+
+  it("names the model of a model limit, and no scope for a limit of the account", () => {
+    const scopeOf = (notice: string) => detectClaudeLimit({ outcome: completed, timeline: turn(notice) }, NOW)?.scope;
+    expect(scopeOf("You've hit your Fable limit · resets 4:30am (UTC)")).toBe("fable");
+    expect(scopeOf("You've hit your Opus limit · resets 4:30am (UTC)")).toBe("opus");
+    expect(scopeOf("You’ve hit your Sonnet limit")).toBe("sonnet");
+    expect(scopeOf("You've reached your Fable limit.")).toBe("fable");
+    expect(scopeOf("You've reached your Fable 5.2 limit · resets 3pm (UTC)")).toBe("fable");
+    expect(scopeOf("You've reached your Haiku limit")).toBe("haiku");
+    for (const notice of [
+      "You've hit your 5-hour limit · resets 3pm (UTC)",
+      "You've hit your session limit · resets 3pm (UTC)",
+      "You've hit your weekly limit · resets Sep 25, 3pm (UTC)",
+      "You've hit your limit · resets 3pm (UTC)",
+      "You've hit your usage limit",
+      "Claude AI usage limit reached|1790150000",
+    ]) {
+      expect(scopeOf(notice)).toBeNull();
+    }
   });
 
   it("recognises weekly and model limits with a date", () => {
@@ -58,8 +92,11 @@ describe("detectClaudeLimit", () => {
   it("ignores warnings, capacity errors and prose about limits", () => {
     const cases = [
       "You've used 85% of your session limit · resets 3pm (Asia/Kolkata)",
+      "You've used 92% of your 5-hour limit · resets 7pm (America/Sao_Paulo)",
       "You're close to your usage credit limit",
       "API Error: Server is temporarily limiting requests (not your usage limit) · Retrying",
+      // Fast mode's cooldown: Claude Code carries on at standard speed.
+      "You've hit your fast limit · resets in 12m",
       `I added a rate limiter. ${"x".repeat(700)}\nYou've hit your session limit is what users will see.`,
     ];
     for (const text of cases) {
@@ -74,6 +111,45 @@ describe("detectClaudeLimit", () => {
       { type: "assistant_message", text: "Done." },
     ];
     expect(detectClaudeLimit({ outcome: completed, timeline }, NOW)).toBeNull();
+  });
+
+  it("stops at an agent_message or scheduled heartbeat prompt when isolating the latest turn", () => {
+    const agentTurnPrompt = {
+      type: "tool_call",
+      callId: "paseo-agent-message:msg-2",
+      name: "agent_message",
+      status: "completed",
+      error: null,
+      agentMessage: { event: "message", sender: { id: "lead", title: "Lead" }, text: "continue" },
+      detail: { type: "plain_text", text: "continue", icon: "bot" },
+    } as AgentTimelineItem;
+    const heartbeatTurnPrompt = {
+      type: "tool_call",
+      callId: "paseo-system:run-2",
+      name: "heartbeat",
+      status: "completed",
+      error: null,
+      detail: { type: "plain_text", text: "run check", icon: "sparkles" },
+    } as AgentTimelineItem;
+
+    for (const prompt of [agentTurnPrompt, heartbeatTurnPrompt]) {
+      const timeline: AgentTimelineItem[] = [
+        ...turn("You've hit your session limit · resets 3pm (Asia/Kolkata)"),
+        prompt,
+        { type: "assistant_message", text: "Done." },
+      ];
+      expect(detectClaudeLimit({ outcome: completed, timeline }, NOW)).toBeNull();
+    }
+
+    // Reopened sessions count turn IDs from 1 again; an intervening agent-prompted turn still separates them.
+    const entries = [
+      { turnId: "1", item: { type: "assistant_message", text: "You've hit your session limit · resets 3pm (Asia/Kolkata)" } as AgentTimelineItem },
+      { turnId: "2", item: agentTurnPrompt },
+      { turnId: "2", item: { type: "assistant_message", text: "Intermediate work." } as AgentTimelineItem },
+      { turnId: "1", item: agentTurnPrompt },
+      { turnId: "1", item: { type: "assistant_message", text: "New session turn." } as AgentTimelineItem },
+    ];
+    expect(turnRows(entries, "1")).toEqual([agentTurnPrompt, { type: "assistant_message", text: "New session turn." }]);
   });
 
   it("recognises every wording Claude Code 2.1.280 uses", () => {
@@ -99,11 +175,43 @@ describe("detectClaudeLimit", () => {
     }
   });
 
+  it("recognises every limit Claude Code 2.1.316 names", () => {
+    const windows = [
+      "You've hit your 5-hour limit · resets 7pm (America/Sao_Paulo) · progress saved",
+      "You've hit your weekly limit · resets Sep 25 at 3pm (UTC)",
+      "You've hit your Opus limit · resets Sep 25 at 3pm (UTC)",
+      "You've hit your Sonnet limit · resets Sep 25 at 3pm (UTC)",
+      "You've hit your Fable limit · resets Sep 25 at 3pm (UTC)",
+      "You've hit your limit · resets 7pm (America/Sao_Paulo)",
+    ];
+    for (const text of windows) {
+      expect(detectClaudeLimit({ outcome: completed, timeline: turn(text) }, NOW)?.kind).toBe("window");
+    }
+    const budgets = [
+      // An org on usage-based billing, and the fallback when the API names no window Claude Code knows.
+      "You've hit your usage limit · contact your admin to increase it",
+      "You've hit your usage limit · resets 7pm (America/Sao_Paulo)",
+      "You've hit your individual usage limit · resets Oct 1, 12am (UTC)",
+      "You've hit your individual spend limit · ask your admin for a higher limit",
+      "You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage?from=cc_cli_limit_message",
+      "You've hit your org's monthly usage limit · resets Oct 1, 12am (UTC)",
+      "You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage",
+      "You've hit your channel's monthly usage limit",
+      "You've hit your channel's monthly spend limit",
+      "You've hit your team's shared budget · ask your admin to raise it at https://claude.ai/admin-settings/usage",
+    ];
+    for (const text of budgets) {
+      expect(detectClaudeLimit({ outcome: completed, timeline: turn(text) }, NOW)?.kind).toBe("budget");
+    }
+  });
+
   it("does not mistake ordinary replies for limits", () => {
     const replies = [
       "You've hit your GitHub API rate limit. Wait an hour and try again.",
       "You've reached your free tier limit on Vercel. Upgrade to deploy more.",
       "You've hit your session limit is what users will see after this change.",
+      "You've hit your 5-hour limit is what users will see after this change.",
+      "You've hit your usage limit on the OpenAI API, so the integration tests were skipped.",
     ];
     for (const text of replies) {
       expect(detectClaudeLimit({ outcome: completed, timeline: turn(text) }, NOW)).toBeNull();
@@ -177,43 +285,6 @@ describe("detectCodexLimit", () => {
   });
 });
 
-describe("detectCodexResumeFailure", () => {
-  it("recognises invalid_encrypted_content as the turn's error code", () => {
-    const event = {
-      outcome: { kind: "failed", error: { message: "400 Bad Request", code: "invalid_encrypted_content" } },
-      timeline: [],
-    } as const;
-    expect(detectCodexResumeFailure(event)).not.toBeNull();
-  });
-
-  it("recognises the API's wording for a foreign thread's encrypted reasoning", () => {
-    const event = {
-      outcome: failed("The encrypted content for item 'rs_123' could not be verified."),
-      timeline: [],
-    };
-    expect(detectCodexResumeFailure(event)).not.toBeNull();
-  });
-
-  it("recognises an organization_id mismatch reported on the timeline", () => {
-    const timeline: AgentTimelineItem[] = [
-      { type: "user_message", text: "continue" },
-      { type: "error", message: "resume failed: organization_id mismatch with the thread's account" },
-    ];
-    expect(detectCodexResumeFailure({ outcome: failed("stream disconnected"), timeline })).not.toBeNull();
-    const notice: AgentTimelineItem[] = [{ type: "notification", level: "error", message: "organization_id does not match" }];
-    expect(detectCodexResumeFailure({ outcome: failed("stream disconnected"), timeline: notice })).not.toBeNull();
-  });
-
-  it("ignores ordinary failures, completed turns and unrelated codes", () => {
-    expect(detectCodexResumeFailure({ outcome: failed("stream disconnected before completion"), timeline: [] })).toBeNull();
-    expect(
-      detectCodexResumeFailure({ outcome: { kind: "failed", error: { message: "bad request", code: "invalid_request" } }, timeline: [] }),
-    ).toBeNull();
-    expect(detectCodexResumeFailure({ outcome: completed, timeline: turn("All done.") })).toBeNull();
-    expect(detectCodexSignOut({ outcome: failed("invalid_encrypted_content"), timeline: [] })).toBeNull();
-  });
-});
-
 describe("reset parsing", () => {
   it("rolls a time that already passed today over to tomorrow", () => {
     expect(parseClaudeReset("resets 9am (Asia/Kolkata)", NOW)).toBe("2026-09-24T03:30:00.000Z");
@@ -244,6 +315,11 @@ describe("sign-in failures", () => {
     expect(detectClaudeSignOut({ outcome: completed, timeline: turn("Not logged in · Please run /login") })).not.toBeNull();
     expect(
       detectClaudeSignOut({ outcome: completed, timeline: turn("Failed to authenticate. API Error: 401 OAuth access token is invalid.") }),
+    ).not.toBeNull();
+    // Its token couldn't be renewed: maybe signed out, maybe another process renewed it first. The
+    // account is only signed out once its sign-in is read again (see `confirmSignedOut`).
+    expect(
+      detectClaudeSignOut({ outcome: completed, timeline: turn("Failed to authenticate: OAuth session expired and could not be refreshed") }),
     ).not.toBeNull();
     expect(detectClaudeSignOut({ outcome: completed, timeline: turn("The login form now validates emails.") })).toBeNull();
   });

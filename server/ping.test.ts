@@ -26,6 +26,7 @@ const reading = (family: Family = "claude", patch: Partial<Usage> = {}): Usage =
   cached: false,
   error: null,
   resets: null,
+  credits: null,
   ...patch,
 });
 
@@ -100,7 +101,7 @@ describe("automatic quota pings", () => {
     await service.refreshUsage(account.id, true);
     await service.stop();
     expect(ping).not.toHaveBeenCalled();
-    expect((await store.read()).accounts[0]!.lastQuotaPingAt).toBeNull();
+    expect((await store.read()).accounts[0]!.lastQuotaPingAt ?? null).toBeNull();
   });
 
   it.each(["claude", "codex"] as const)("sends one %s ping using the selected home and model", async (family) => {
@@ -151,7 +152,7 @@ describe("automatic quota pings", () => {
     await vi.waitFor(() => expect(adapter.prepareHome).toHaveBeenCalled());
     await service.refreshUsage(account.id, true);
     expect(ping).not.toHaveBeenCalled();
-    expect((await store.read()).accounts[0]!.lastQuotaPingAt).toBeNull();
+    expect((await store.read()).accounts[0]!.lastQuotaPingAt ?? null).toBeNull();
     enable();
     // The skipped attempt may still be unwinding in the background; retry until it has released the account.
     await vi.waitFor(async () => {
