@@ -100,7 +100,7 @@ A new workspace has no agent yet, so its message box has no account button, and 
 
 ### Keep a Codex chat in the same conversation (optional)
 
-Off by default. Turn on **Keep a Codex chat in the same conversation** and a usage limit reloads the same agent on another ChatGPT account, in the same workspace or another one (two personal accounts, say). That tab is the only one writing the thread: ZeroSub does not resume it from a second tab. Before the reload, it checks that the other account's home links `sessions/` to the same session directory. A plain `sessions` folder does not count. On Windows a failed junction is only a warning, and that account keeps the new tab.
+Off by default. Turn on **Keep a Codex chat in the same conversation** and a usage limit reloads the same agent on another ChatGPT account, in the same workspace or another one (two personal accounts, say). Picking another ChatGPT account from an agent's account button does the same, even on a tab whose task had already continued in another tab: that agent becomes the task's current tab again. That tab is the only one writing the thread: ZeroSub does not resume it from a second tab. Before the reload, it checks that the other account's home links `sessions/` to the same session directory. A plain `sessions` folder does not count. On Windows a failed junction is only a warning, and that account keeps the new tab.
 
 These still open a new tab:
 

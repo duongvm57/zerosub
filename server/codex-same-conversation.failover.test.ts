@@ -450,3 +450,56 @@ describe("Codex same-conversation failover", () => {
     expect(t.notes.at(-1)).toMatchObject(row);
   });
 });
+
+describe("Codex same-conversation by hand", () => {
+  it("reloads the picked account in this agent's own conversation, in another workspace too", async () => {
+    const t = await setup({ sameConversation: true, identityB: "chatgpt|other|b@example.com" });
+    const summary = await t.service.setAgentAccount(t.paseo as never, "root", "b");
+    expect(summary.reopened).toEqual(["root"]);
+    expect(t.reopened).toEqual(["root"]);
+    expect(t.created).toEqual([]);
+    const state = await t.store.read();
+    expect(state.bindings.root).toMatchObject({ accountId: "b", source: "user" });
+    expect(state.sessions.root?.accountId).toBe("b");
+    expect(t.notes.at(-1)).toMatchObject({ outcome: "switched", sameConversation: true, reason: "manual", to: "B" });
+  });
+
+  it("opens a new tab as before when the option is off", async () => {
+    const t = await setup();
+    await t.service.setAgentAccount(t.paseo as never, "root", "b");
+    expect(t.reopened).toEqual([]);
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("takes a parked tab back as the task's current one, so a later limit moves it again", async () => {
+    const t = await setup();
+    await t.endTurn(LIMIT);
+    expect(t.created).toHaveLength(1);
+    const tab = t.created[0]!.agentId!;
+    expect((await t.store.read()).continuations.root?.activeAgentId).toBe(tab);
+
+    t.service.setPreferences(preferences.schema.parse({ codexSameConversation: true }));
+    await t.store.update((draft) => {
+      const a = draft.accounts.find((account) => account.id === "a")!;
+      a.limitedUntil = null;
+      a.limitKind = null;
+    });
+    await t.service.setAgentAccount(t.paseo as never, "root", "b");
+    const state = await t.store.read();
+    expect(state.sessions.root?.accountId).toBe("b");
+    expect(state.continuations.root?.activeAgentId).toBe("root");
+    expect(t.created).toHaveLength(1);
+  });
+
+  it("puts the agent back and opens the picked account's tab when its first turn there can't resume the thread", async () => {
+    const t = await setup({ sameConversation: true });
+    await t.service.setAgentAccount(t.paseo as never, "root", "b");
+    await t.endTurn(DECRYPT);
+    expect(t.created).toHaveLength(1);
+    const state = await t.store.read();
+    expect(state.sessions.root?.accountId).toBe("a");
+    expect(state.bindings.root?.accountId).toBe("a");
+    expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", reason: "manual", detail: "B could not resume this thread." });
+    expect(t.sent.map((entry) => entry.text).join("\n")).toContain('you moved the work to your ChatGPT account "B", which could not resume the thread');
+  });
+});

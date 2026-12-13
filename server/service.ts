@@ -395,6 +395,8 @@ interface ConversationMemberPin {
 interface SameConversationProbe {
   fromAccountId: string;
   toAccountId: string;
+  /** What moved the agent: its account's limit, or the user's pick. */
+  reason: "limit" | "manual";
   previousBinding: Binding | undefined;
   members: ConversationMemberPin[];
 }
@@ -3501,10 +3503,8 @@ export class Service {
   }
 
   /**
-   * Reloads this Codex agent on `next` when both accounts are ChatGPT sign-ins and `next`
-   * really links `sessions/`. One write updates the binding and this agent's continuation record,
-   * so a later handoff still sees one tab. A failed reload puts that write back and returns false,
-   * and the caller opens today's new tab.
+   * Failover's same-conversation move: reloads the agent on `next` (see `reloadSameConversation`),
+   * notes it and carries it on. False leaves the caller to open today's new tab.
    */
   private async keptSameConversation(
     paseo: PaseoApi,
@@ -3516,41 +3516,9 @@ export class Service {
     reason: SwitchRow["reason"],
     endedAt: number,
   ): Promise<boolean> {
-    if (problem.kind !== "limit" || account.family !== "codex" || next.family !== "codex") return false;
-    const eligible = codexHandoffMode({
-      enabled: this.prefs.codexSameConversation && !this.sameConversationBlocked.has(agentId),
-      chatgptSignIns: chatgptSignIns(account.identity, next.identity),
-      // The link is checked below, after the other gates, so a disabled option does not touch homes.
-      sessionsShared: true,
-      limitMessage: problem.hit.message,
-    });
-    if (eligible === "new-tab") return false;
-    await this.prepareSharedSessions(account);
-    await this.prepareSharedSessions(next);
-    if (!(await codexSessionsShared(next.home, account.home))) return false;
-
-    const seen = await this.store.read();
-    const previousBinding = seen.bindings[agentId];
-    const members = this.conversationPins(seen, agentId);
-    await this.store.update((draft) => {
-      draft.bindings[agentId] = { accountId: next.id, source: "auto", at: new Date().toISOString() };
-      for (const chain of Object.values(draft.continuations)) {
-        const member = chain.members[agentId];
-        if (!member) continue;
-        member.accountId = next.id;
-        member.identity = next.identity;
-        member.email = next.email;
-      }
-    });
-    const result = await this.reopenAgent(paseo, agentId, { settle: true, sameConversation: true });
-    const landed = (await this.store.read()).sessions[agentId]?.accountId === next.id;
-    if (result.outcome !== "reopened" || !landed) {
-      this.deferred.delete(agentId);
-      await this.restoreConversationPin(agentId, previousBinding, members);
-      return false;
-    }
-    this.switchGuard.note(agentId, Date.now());
-    this.sameConversationProbe.set(agentId, { fromAccountId: account.id, toAccountId: next.id, previousBinding, members });
+    if (problem.kind !== "limit") return false;
+    const result = await this.reloadSameConversation(paseo, agentId, account, next, { reason: "limit", limitMessage: problem.hit.message });
+    if (!result) return false;
     const continued = !result.speedError && this.prefs.autoContinue && (await this.untouchedSince(paseo, agentId, endedAt));
     await this.appendRow(paseo, agentId, {
       ...base,
@@ -3563,6 +3531,60 @@ export class Service {
     });
     if (continued) await this.carryOn(paseo, agentId, endedAt);
     return true;
+  }
+
+  /**
+   * Reloads this Codex agent on `to` in its own conversation, when the option is on and both
+   * accounts are ChatGPT sign-ins and `to` really links `sessions/`. One write updates the binding
+   * and this agent's continuation record and makes it its task's current tab, so a later handoff
+   * still sees one tab. Its first turn there is watched (`sameConversationProbe`): one that can't
+   * resume the thread puts the agent back. Null when it isn't eligible, or the reload didn't land
+   * (that write is put back), and the caller opens today's new tab.
+   */
+  private async reloadSameConversation(
+    paseo: PaseoApi,
+    agentId: string,
+    from: StoredAccount,
+    to: StoredAccount,
+    options: { reason: SameConversationProbe["reason"]; limitMessage: string },
+  ): Promise<Extract<ReopenResult, { outcome: "reopened" }> | null> {
+    if (from.family !== "codex" || to.family !== "codex") return null;
+    const eligible = codexHandoffMode({
+      enabled: this.prefs.codexSameConversation && !this.sameConversationBlocked.has(agentId),
+      chatgptSignIns: chatgptSignIns(from.identity, to.identity),
+      // The link is checked below, after the other gates, so a disabled option does not touch homes.
+      sessionsShared: true,
+      limitMessage: options.limitMessage,
+    });
+    if (eligible === "new-tab") return null;
+    await this.prepareSharedSessions(from);
+    await this.prepareSharedSessions(to);
+    if (!(await codexSessionsShared(to.home, from.home))) return null;
+
+    const seen = await this.store.read();
+    const previousBinding = seen.bindings[agentId];
+    const members = this.conversationPins(seen, agentId);
+    await this.store.update((draft) => {
+      draft.bindings[agentId] = { accountId: to.id, source: options.reason === "manual" ? "user" : "auto", at: new Date().toISOString() };
+      for (const chain of Object.values(draft.continuations)) {
+        const member = chain.members[agentId];
+        if (!member) continue;
+        member.accountId = to.id;
+        member.identity = to.identity;
+        member.email = to.email;
+        chain.activeAgentId = agentId;
+      }
+    });
+    const result = await this.reopenAgent(paseo, agentId, { settle: true, sameConversation: true });
+    const landed = (await this.store.read()).sessions[agentId]?.accountId === to.id;
+    if (result.outcome !== "reopened" || !landed) {
+      this.deferred.delete(agentId);
+      await this.restoreConversationPin(agentId, previousBinding, members);
+      return null;
+    }
+    this.switchGuard.note(agentId, Date.now());
+    this.sameConversationProbe.set(agentId, { fromAccountId: from.id, toAccountId: to.id, reason: options.reason, previousBinding, members });
+    return result;
   }
 
   /**
@@ -3589,8 +3611,8 @@ export class Service {
           family,
           from: from.label,
           to: to.label,
-          reason: "limit",
-          resetsAt: from.limitedUntil,
+          reason: probe.reason,
+          resetsAt: probe.reason === "limit" ? from.limitedUntil : null,
           continued: false,
           continuedIn: null,
           toFamily: null,
@@ -3601,15 +3623,17 @@ export class Service {
         });
         return;
       }
-      const why = `its ChatGPT account (${from.label}) reached its usage limit, and ${to.label} could not resume the thread`;
+      const why = probe.reason === "limit"
+        ? `its ChatGPT account (${from.label}) reached its usage limit, and ${to.label} could not resume the thread`
+        : `you moved the work to your ChatGPT account "${to.label}", which could not resume the thread`;
       try {
-        const continuation = await this.continueElsewhere(paseo, agentId, to, why, timeline, "auto");
+        const continuation = await this.continueElsewhere(paseo, agentId, to, why, timeline, probe.reason === "limit" ? "auto" : "user");
         await this.appendRow(paseo, agentId, {
           family,
           from: from.label,
           to: to.label,
-          reason: "limit",
-          resetsAt: from.limitedUntil,
+          reason: probe.reason,
+          resetsAt: probe.reason === "limit" ? from.limitedUntil : null,
           continued: true,
           continuedIn: continuation,
           toFamily: null,
@@ -3624,8 +3648,8 @@ export class Service {
           family,
           from: from.label,
           to: to.label,
-          reason: "limit",
-          resetsAt: from.limitedUntil,
+          reason: probe.reason,
+          resetsAt: probe.reason === "limit" ? from.limitedUntil : null,
           continued: false,
           continuedIn: null,
           toFamily: null,
@@ -4995,8 +5019,32 @@ export class Service {
         const current = binding?.source === "thread" ? binding.accountId : this.runningOn(state, agentId, family);
         if (current === target.id) return emptySummary();
         if (!HAND_OFF[family]) throw new Error(stays(family, findAccount(state, current)?.label ?? null));
-        const from = findAccount(state, current)?.label ?? null;
+        const fromAccount = findAccount(state, current);
+        const from = fromAccount?.label ?? null;
         const handoff = (async (): Promise<ReopenSummary> => {
+          // With "Keep a Codex chat in the same conversation" on, the picked account takes over this
+          // agent's own conversation; a new tab only when it can't.
+          const reloaded = fromAccount
+            ? await this.withSwitch(agentId, () => this.reloadSameConversation(paseo, agentId, fromAccount, target, { reason: "manual", limitMessage: "" }))
+            : null;
+          if (reloaded) {
+            await this.appendRow(paseo, agentId, {
+              family,
+              from,
+              to: target.label,
+              reason: "manual",
+              resetsAt: null,
+              continued: false,
+              continuedIn: null,
+              toFamily: null,
+              toProvider: null,
+              outcome: "switched",
+              sameConversation: true,
+              detail: reloaded.speedError ? `Couldn't check Codex speed: ${reloaded.speedError}` : null,
+              at: new Date().toISOString(),
+            });
+            return { ...emptySummary(), reopened: [agentId] };
+          }
           const continuation = await this.withSwitch(agentId, () => this.continueElsewhere(
             paseo,
             agentId,
