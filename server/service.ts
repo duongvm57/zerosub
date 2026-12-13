@@ -87,7 +87,7 @@ import {
   type RegionSource,
 } from "./bedrock";
 import { claudeCliCredentialConflict } from "./claude";
-import { codexHandoffMode, encryptedResumeFailure, sameWorkspace, turnFailedText } from "./codex-same-conversation";
+import { chatgptSignIns, codexHandoffMode, encryptedResumeFailure, turnFailedText } from "./codex-same-conversation";
 import { CodexContinuations, MESSAGE_PREFIX, UnresolvableEpochError, fitInstructions, matchesTransfer, readUpdates, ready, sentDigestOf, snapshot, transferMarker, waitForCreated, waitForSource, type Agent } from "./continuations";
 import { CODEX_FAST_METADATA_KEY, HANDOFF_ACCOUNT_METADATA_KEY, canUseCodexFast, codexFastChoice, standardSpeed, syncCodexSpeed, type CodexSpeedCatalog, type CodexSpeedHandle, type CodexSpeedState } from "./codex-fast";
 import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent, continuationPrompt, promptInstruction, updatePrompt, type Continuation } from "./handoff";
@@ -3501,7 +3501,7 @@ export class Service {
   }
 
   /**
-   * Reloads this Codex agent on `next` when both accounts are members of one workspace and `next`
+   * Reloads this Codex agent on `next` when both accounts are ChatGPT sign-ins and `next`
    * really links `sessions/`. One write updates the binding and this agent's continuation record,
    * so a later handoff still sees one tab. A failed reload puts that write back and returns false,
    * and the caller opens today's new tab.
@@ -3519,7 +3519,7 @@ export class Service {
     if (problem.kind !== "limit" || account.family !== "codex" || next.family !== "codex") return false;
     const eligible = codexHandoffMode({
       enabled: this.prefs.codexSameConversation && !this.sameConversationBlocked.has(agentId),
-      sameWorkspace: sameWorkspace(account.identity, next.identity),
+      chatgptSignIns: chatgptSignIns(account.identity, next.identity),
       // The link is checked below, after the other gates, so a disabled option does not touch homes.
       sessionsShared: true,
       limitMessage: problem.hit.message,

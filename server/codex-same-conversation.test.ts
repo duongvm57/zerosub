@@ -2,27 +2,25 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { SwitchRowSchema } from "../shared/timeline";
 import type { AgentTimelineItem } from "./adapter";
-import { codexHandoffMode, encryptedResumeFailure, sameWorkspace, turnFailedText, workspaceOutOfCredits } from "./codex-same-conversation";
+import { chatgptSignIns, codexHandoffMode, encryptedResumeFailure, turnFailedText, workspaceOutOfCredits } from "./codex-same-conversation";
 
 const WS = "chatgpt|ws|a@example.com";
 const SAME = "chatgpt|ws|b@example.com";
 const OTHER = "chatgpt|other|b@example.com";
 const EMAIL = "chatgpt-email|a@example.com|ws";
 
-describe("sameWorkspace", () => {
-  it("matches two members of one workspace and nothing else", () => {
-    expect(sameWorkspace(WS, SAME)).toBe(true);
-    expect(sameWorkspace(WS, OTHER)).toBe(false);
-    expect(sameWorkspace(WS, EMAIL)).toBe(false);
-    expect(sameWorkspace(EMAIL, "chatgpt-email|b@example.com|ws")).toBe(false);
-    expect(sameWorkspace("chatgpt|ws", "chatgpt|ws|b@example.com")).toBe(false);
-    expect(sameWorkspace(null, SAME)).toBe(false);
-    expect(sameWorkspace(WS, WS)).toBe(true);
+describe("chatgptSignIns", () => {
+  it("matches any two ChatGPT sign-ins, in one workspace or two, and no API key", () => {
+    expect(chatgptSignIns(WS, SAME)).toBe(true);
+    expect(chatgptSignIns(WS, OTHER)).toBe(true);
+    expect(chatgptSignIns(WS, EMAIL)).toBe(true);
+    expect(chatgptSignIns(WS, "azure|https://example.openai.azure.com|0123456789abcdef")).toBe(false);
+    expect(chatgptSignIns(null, SAME)).toBe(false);
   });
 });
 
 describe("codexHandoffMode", () => {
-  const ready = { enabled: true, sameWorkspace: true, sessionsShared: true, limitMessage: "You've hit your usage limit." };
+  const ready = { enabled: true, chatgptSignIns: true, sessionsShared: true, limitMessage: "You've hit your usage limit." };
 
   it("reloads the same agent only when every gate passes", () => {
     expect(codexHandoffMode(ready)).toBe("same-agent");
@@ -30,7 +28,7 @@ describe("codexHandoffMode", () => {
 
   it.each([
     ["the option is off", { enabled: false }],
-    ["the workspace differs", { sameWorkspace: false }],
+    ["the next account isn't a ChatGPT sign-in", { chatgptSignIns: false }],
     ["sessions are not shared", { sessionsShared: false }],
     ["the workspace is out of credits", { limitMessage: "Your workspace is out of credits. Add credits to continue." }],
   ])("opens a new tab when %s", (_name, patch) => {

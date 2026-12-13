@@ -50,9 +50,9 @@ export const preferences = defineSettings({
     /** Thinking option that model offers, from this host's catalog. Empty uses the model's default. */
     forkOpenCodeThinking: z.string().default(""),
     /**
-     * Off unless turned on. Two ChatGPT accounts in one workspace may keep a Codex conversation:
-     * a limit reloads that agent on the other account. Every other case, including a workspace
-     * that is out of credits, still opens a new tab. A failed resume puts the agent back and
+     * Off unless turned on. Any two ChatGPT sign-ins may keep a Codex conversation, in any
+     * workspace: a limit reloads that agent on the other account. A workspace that is out of
+     * credits, or an Azure account, still opens a new tab. A failed resume puts the agent back and
      * opens that tab.
      */
     codexSameConversation: z.boolean().default(false),

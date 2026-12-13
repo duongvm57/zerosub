@@ -100,20 +100,19 @@ A new workspace has no agent yet, so its message box has no account button, and 
 
 ### Keep a Codex chat in the same conversation (optional)
 
-Off by default. Turn on **Keep a Codex chat in the same conversation** for two ChatGPT accounts that are members of one workspace (`chatgpt|<workspace>|<email>`). A usage limit then reloads the same agent on the other account. That tab is the only one writing the thread: ZeroSub does not resume it from a second tab. Before the reload, it checks that the other account's home links `sessions/` to the same session directory. A plain `sessions` folder does not count. On Windows a failed junction is only a warning, and that account keeps the new tab.
+Off by default. Turn on **Keep a Codex chat in the same conversation** and a usage limit reloads the same agent on another ChatGPT account, in the same workspace or another one (two personal accounts, say). That tab is the only one writing the thread: ZeroSub does not resume it from a second tab. Before the reload, it checks that the other account's home links `sessions/` to the same session directory. A plain `sessions` folder does not count. On Windows a failed junction is only a warning, and that account keeps the new tab.
 
 These still open a new tab:
 
 - the option is off
-- the accounts are in different workspaces
-- an account is known only as `chatgpt-email|…`
+- the next account is an Azure OpenAI key, not a ChatGPT sign-in
 - the limit says the workspace is out of credits
 - the other home does not link `sessions/`
 - the first turn after the switch fails because the thread cannot be decrypted or resumed (`invalid_encrypted_content`, `organization_id mismatch`)
 
 That last failure puts the agent back on the previous account, in the same write as its continuation record, and opens today's continuation tab.
 
-On 2026-11-15, my fork continued one conversation from member A to member B of the same workspace on macOS 27.0.1 with Codex 0.167.0. That hop was a workspace credit limit, which this option still opens in a new tab. The run did not cover a second workspace or an email-only identity.
+On 2026-11-15, upstream continued one conversation from member A to member B of the same workspace on macOS 27.0.1 with Codex 0.167.0. Accounts in different workspaces aren't verified: Codex encrypts a thread's reasoning per organization, so such a resume may fail on its first turn. When it does, the agent goes back and the new tab opens as above, and ZeroSub doesn't try that agent in the same conversation again until one of its turns completes.
 
 ### Share MCP sign-ins between Claude accounts (optional)
 

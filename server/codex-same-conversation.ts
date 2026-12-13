@@ -1,25 +1,22 @@
 /**
- * Opt-in handoff for two ChatGPT members of one workspace. `sameAccountIdentity` stays exact:
- * different emails in one workspace are different accounts. This only asks whether the workspace
- * id is the same, and only for keys shaped `chatgpt|<workspace>|<email>`.
+ * Opt-in handoff that reloads a Codex conversation on another ChatGPT sign-in, in any workspace.
+ * Whether the other account can read the thread's encrypted reasoning is learned from its first
+ * turn: a failed resume puts the agent back and opens a new tab (see `encryptedResumeFailure`).
  */
 
 import type { AgentTimelineItem } from "./adapter";
 import { isTurnPrompt } from "./handoff";
 
-/** `chatgpt|<workspace>|<email>`. An email-only key, or a workspace id with no member, is not one. */
-const WORKSPACE_MEMBER = /^chatgpt\|([^|]+)\|([^|]+)$/;
+/** A ChatGPT sign-in (`chatgpt|<workspace>|<email>`, or `chatgpt-email|…` when the workspace is unknown), not an API key. */
+const CHATGPT_SIGN_IN = /^chatgpt(?:-email)?\|/;
 const WORKSPACE_CREDITS = /^Your workspace is out of credits\b/i;
 const RESUME_FAILURE =
   /invalid_encrypted_content|organization[_ ]id mismatch|unable to decrypt|could not decrypt|can(?:no|')t decrypt|decryption failed|failed to decrypt|failed to verify (?:the )?encrypted|Native account resume selected a different thread or provider|Native resume selected a different provider/i;
 
 export type CodexHandoff = "same-agent" | "new-tab";
 
-export function sameWorkspace(left: string | null | undefined, right: string | null | undefined): boolean {
-  const a = left ? WORKSPACE_MEMBER.exec(left) : null;
-  const b = right ? WORKSPACE_MEMBER.exec(right) : null;
-  if (!a?.[1] || !b?.[1]) return false;
-  return a[1] === b[1];
+export function chatgptSignIns(left: string | null | undefined, right: string | null | undefined): boolean {
+  return CHATGPT_SIGN_IN.test(left ?? "") && CHATGPT_SIGN_IN.test(right ?? "");
 }
 
 export function workspaceOutOfCredits(message: string): boolean {
@@ -27,17 +24,17 @@ export function workspaceOutOfCredits(message: string): boolean {
 }
 
 /**
- * Same-agent only when the option is on, both accounts are members of one workspace, the
- * destination home really shares `sessions/`, and the limit is not the workspace credit pool.
- * Anything else keeps today's new tab.
+ * Same-agent only when the option is on, both accounts are ChatGPT sign-ins (an Azure key can't
+ * read the thread), the destination home really shares `sessions/`, and the limit is not the
+ * workspace credit pool. Anything else keeps today's new tab.
  */
 export function codexHandoffMode(input: {
   enabled: boolean;
-  sameWorkspace: boolean;
+  chatgptSignIns: boolean;
   sessionsShared: boolean;
   limitMessage: string;
 }): CodexHandoff {
-  if (!input.enabled || !input.sameWorkspace || !input.sessionsShared) return "new-tab";
+  if (!input.enabled || !input.chatgptSignIns || !input.sessionsShared) return "new-tab";
   if (workspaceOutOfCredits(input.limitMessage)) return "new-tab";
   return "same-agent";
 }

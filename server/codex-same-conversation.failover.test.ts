@@ -327,11 +327,12 @@ describe("Codex same-conversation failover", () => {
     expect((await t.store.read()).bindings.root?.accountId).toBe("a");
   });
 
-  it("opens a new tab for another workspace or an email-only key", async () => {
+  it("reloads the same agent for an account in another workspace or known only by email", async () => {
     const other = await setup({ sameConversation: true, identityB: "chatgpt|other|b@example.com" });
     await other.endTurn(LIMIT);
-    expect(other.created).toHaveLength(1);
-    expect(other.reopened).toEqual([]);
+    expect(other.reopened).toEqual(["root"]);
+    expect(other.created).toEqual([]);
+    expect((await other.store.read()).sessions.root?.accountId).toBe("b");
 
     const email = await setup({
       sameConversation: true,
@@ -339,8 +340,15 @@ describe("Codex same-conversation failover", () => {
       identityB: "chatgpt-email|b@example.com|ws",
     });
     await email.endTurn(LIMIT);
-    expect(email.created).toHaveLength(1);
-    expect(email.reopened).toEqual([]);
+    expect(email.reopened).toEqual(["root"]);
+    expect(email.created).toEqual([]);
+  });
+
+  it("opens a new tab when the next account is an Azure key, which can't read the thread", async () => {
+    const t = await setup({ sameConversation: true, identityB: "azure|https://example.openai.azure.com|0123456789abcdef" });
+    await t.endTurn(LIMIT);
+    expect(t.reopened).toEqual([]);
+    expect(t.created).toHaveLength(1);
   });
 
   it("opens a new tab when the other home does not link sessions", async () => {
