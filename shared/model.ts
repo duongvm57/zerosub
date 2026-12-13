@@ -41,10 +41,10 @@ export function shownFamilies(accounts: readonly { family: Family }[]): Family[]
 
 /**
  * For a provider whose conversations can't change accounts in place: one with history carries on in a
- * new agent on the account picked for it (Codex's). False for Grok, Cursor and Antigravity, which stay on their
- * account until moving them is known to work; only new agents follow a pick or the default.
+ * new agent on the account picked for it (Codex's and Antigravity's). False for Grok and Cursor, which
+ * stay on their account until moving them is known to work; only new agents follow a pick or the default.
  */
-export const HAND_OFF: Record<Family, boolean> = { claude: true, codex: true, pi: true, grok: false, cursor: false, antigravity: false };
+export const HAND_OFF: Record<Family, boolean> = { claude: true, codex: true, pi: true, grok: false, cursor: false, antigravity: true };
 
 /** Stands for a proxy's password (or a user name with none) wherever the proxy is shown. */
 export const HIDDEN = "•••";
@@ -58,6 +58,11 @@ export const UsageWindowSchema = z.object({
   resetsAt: z.string().nullable(),
   /** How long the window is, in minutes. Only Codex readings have it; `null` when Codex doesn't say. */
   minutes: z.number().nullable().optional(),
+  /**
+   * The models a narrower window limits, as a `modelLimits` scope, when its label doesn't name them:
+   * Antigravity's model groups ("gemini", "claude|gpt"). Windows of one group share it.
+   */
+  scope: z.string().optional(),
 });
 export type UsageWindow = z.infer<typeof UsageWindowSchema>;
 

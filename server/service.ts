@@ -2175,7 +2175,7 @@ export class Service {
       return this.moveOff(paseo, agentId, family, account.id, row, endedAt);
     }
 
-    // A ChatGPT thread can't move to another account; carry the work on in a new agent there.
+    // A ChatGPT or Antigravity thread can't move to another account; carry the work on in a new agent there.
     if (!this.prefs.autoContinue || !HAND_OFF[family]) {
       await this.appendRow(paseo, agentId, {
         ...base,
@@ -2187,11 +2187,12 @@ export class Service {
       return;
     }
     const paid = isPaidStandIn(next, this.prefs.paidApiFallback);
+    const provider = FAMILY_LABEL[family];
     const why =
       (reason === "limit"
-        ? `its ChatGPT account (${account.label}) reached its usage limit`
-        : `its ChatGPT account (${account.label}) was signed out`) +
-      (paid ? ` and every other ChatGPT account is out too, so it moved to Azure OpenAI (${next.label}, a paid API billed per token)` : "");
+        ? `its ${provider} account (${account.label}) reached its usage limit`
+        : `its ${provider} account (${account.label}) was signed out`) +
+      (paid ? ` and every other ${provider} account is out too, so it moved to Azure OpenAI (${next.label}, a paid API billed per token)` : "");
     try {
       const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto");
       this.switchGuard.note(agentId, now);
@@ -3687,6 +3688,7 @@ export class Service {
       why,
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: target.id,
+      previous: PROVIDER_NAME[target.family],
       bind: async (newAgentId) => {
         await this.store.update((draft) => {
           draft.bindings[newAgentId] = {
@@ -4350,7 +4352,18 @@ export class Service {
    * again (under 90%) lifts a limit a reading set, or a turn's once it has settled. Past ones are dropped.
    */
   private async noteModelWindows(accountId: string, windows: readonly UsageWindow[], now: number): Promise<void> {
-    const own = windows.filter((window) => !capsAccount(window));
+    // Windows that share a scope (an Antigravity group's weekly and 5-hour) limit it together: any
+    // full one holds it until the last of them resets, and it lifts once none of them is near full.
+    const scopes = new Map<string, { until: string | null; roomy: boolean }>();
+    for (const window of windows) {
+      if (capsAccount(window)) continue;
+      const scope = windowScope(window);
+      const entry = scopes.get(scope) ?? { until: null, roomy: true };
+      const resets = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+      if (window.usedPercent >= 100 && resets > now && (!entry.until || resets > Date.parse(entry.until))) entry.until = window.resetsAt;
+      if (window.usedPercent >= 90) entry.roomy = false;
+      scopes.set(scope, entry);
+    }
     const apply = (limits: StoredAccount["modelLimits"]): boolean => {
       let changed = false;
       for (const [scope, limit] of Object.entries(limits)) {
@@ -4358,14 +4371,13 @@ export class Service {
         delete limits[scope];
         changed = true;
       }
-      for (const window of own) {
-        const scope = windowScope(window);
+      for (const [scope, { until, roomy }] of scopes) {
         const held = limits[scope];
-        if (window.usedPercent >= 100 && window.resetsAt && Date.parse(window.resetsAt) > now) {
+        if (until) {
           if (held) continue;
-          limits[scope] = { until: window.resetsAt, at: new Date(now).toISOString(), source: "reading" };
+          limits[scope] = { until, at: new Date(now).toISOString(), source: "reading" };
           changed = true;
-        } else if (held && window.usedPercent < 90 && (held.source === "reading" || now - Date.parse(held.at) > LIMIT_TRUST_MS)) {
+        } else if (held && roomy && (held.source === "reading" || now - Date.parse(held.at) > LIMIT_TRUST_MS)) {
           delete limits[scope];
           changed = true;
         }

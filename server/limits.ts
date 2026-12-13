@@ -131,6 +131,71 @@ export function detectCodexLimit(event: TurnEvent, now: Date = new Date()): Limi
   return null;
 }
 
+/**
+ * Antigravity's quota notices (agy 1.5): "You've reached your quota limit." or "You've reached your
+ * Gemini Models quota limit. Resets …", where the name is a model group's (quota is shared within a
+ * group), plus the older "You have exhausted your quota on this model." An organization's empty
+ * prepaid balance is a budget that no window lifts.
+ */
+const AGY_QUOTA = new RegExp(`You${APOSTROPHE}ve reached your (?:(.{1,80}?) )?quota limit\\.(?: Resets [^\\n]{1,80}?\\.)?`);
+const AGY_LIMITS: ReadonlyArray<{ pattern: RegExp; kind: LimitKind }> = [
+  { pattern: AGY_QUOTA, kind: "window" },
+  { pattern: /You have exhausted your quota on this model\./, kind: "window" },
+  { pattern: new RegExp(`Your organization${APOSTROPHE}s prepaid balance is insufficient\\b`), kind: "budget" },
+];
+const AGY_SIGNED_OUT = /You are not logged into Antigravity|Please sign in\b|Authentication required\b/i;
+
+/**
+ * The `modelLimits` scope of an Antigravity model group, or of a model it names: each vendor's first
+ * word, so it covers that vendor's model ids. "Gemini Models" → `gemini`, "Claude and GPT models" →
+ * `claude|gpt`. Null when the name has no such word.
+ */
+export function antigravityScope(name: string): string | null {
+  const vendors = name
+    .toLowerCase()
+    .split(/\s*(?:,|&|\/|\band\b)\s*/)
+    .map((part) => part.match(/[a-z0-9]+/)?.[0])
+    .filter((word): word is string => word !== undefined && word !== "models" && word !== "model");
+  return vendors.length > 0 ? [...new Set(vendors)].join("|") : null;
+}
+
+function antigravityHit(text: string, atStart: boolean): LimitHit | null {
+  for (const { pattern, kind } of AGY_LIMITS) {
+    const match = pattern.exec(text);
+    if (!match || (atStart && match.index !== 0)) continue;
+    const group = pattern === AGY_QUOTA ? match[1] : undefined;
+    return { message: match[0], kind, resetsAt: null, scope: group ? antigravityScope(group) : null };
+  }
+  return null;
+}
+
+/**
+ * A turn that ran out of an Antigravity quota. agy reports it as the turn's error over ACP, read
+ * anywhere in the failure, error rows and `[System Error]` replies; in one of the last replies it has
+ * to start a line, so prose quoting it doesn't count. A named group's quota limits only that group's
+ * models (`scope`); the reset time comes from the next usage reading.
+ */
+export function detectAntigravityLimit(event: TurnEvent): LimitHit | null {
+  for (const text of notices(event, false)) {
+    const found = antigravityHit(text, false);
+    if (found) return found;
+  }
+  for (const text of notices(event, true)) {
+    for (const line of text.split("\n")) {
+      const found = antigravityHit(line.trim(), true);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** An Antigravity turn that failed because agy has no valid sign-in for the account. */
+export function detectAntigravitySignOut(event: TurnEvent): string | null {
+  if (event.outcome.kind !== "failed") return null;
+  for (const text of notices(event, false)) if (AGY_SIGNED_OUT.test(text)) return firstLine(text);
+  return null;
+}
+
 /** A turn that failed because the account's login is no longer valid. */
 export function detectClaudeSignOut(event: TurnEvent): string | null {
   for (const text of notices(event, true)) if (CLAUDE_SIGNED_OUT.test(firstLine(text))) return firstLine(text);

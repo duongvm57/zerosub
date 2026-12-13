@@ -986,6 +986,11 @@ describe("limits of one model's own window", () => {
     expect(scopeCoversModel("fable", "fable")).toBe(true);
     expect(scopeCoversModel("Fable", "Claude-Fable-5.2")).toBe(true);
     expect(scopeCoversModel("opus", "claude-fable-5-2")).toBe(false);
+    // A model group's scope lists its vendors: any of them covers the model.
+    expect(scopeCoversModel("claude|gpt", "claude-opus-5-5-high")).toBe(true);
+    expect(scopeCoversModel("claude|gpt", "gpt-5-codex")).toBe(true);
+    expect(scopeCoversModel("claude|gpt", "gemini-4-neon-high")).toBe(false);
+    expect(scopeCoversModel("|", "gemini-4-neon-high")).toBe(false);
     expect(scopeCoversModel("fable", "claude-fables")).toBe(false);
     expect(scopeCoversModel("fable", null)).toBe(false);
     expect(scopeCoversModel("fable", undefined)).toBe(false);

@@ -115,12 +115,12 @@ export function capsAccount(window: UsageWindow): boolean {
 }
 
 /**
- * The model or surface a narrower window belongs to, lowercase: "fable" for "Weekly · Fable", else
- * the window's id. It names the key of an account's `modelLimits`.
+ * The model or surface a narrower window belongs to, lowercase: the scope the reading gave it, else
+ * "fable" for "Weekly · Fable", else the window's id. It names the key of an account's `modelLimits`.
  */
 export function windowScope(window: UsageWindow): string {
   const named = window.label.match(/^Weekly\s*·\s*(.+)$/i)?.[1]?.trim();
-  return (named || window.id).toLowerCase();
+  return (window.scope || named || window.id).toLowerCase();
 }
 
 /** The busiest window that caps the whole account: how much room it has left for any model. */

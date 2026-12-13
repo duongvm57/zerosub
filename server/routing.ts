@@ -53,15 +53,17 @@ function tokens(text: string): string[] {
 
 /**
  * Whether a model limit's scope ("fable") covers a model id ("claude-fable-5-2"): every word of the
- * scope is a word of the model. An unknown or default model is covered by nothing, so it's never
- * kept off an account for a limit of one model.
+ * scope is a word of the model. A scope can list alternatives (`claude|gpt`, a model group) and
+ * covers a model any of them covers. An unknown or default model is covered by nothing, so it's
+ * never kept off an account for a limit of one model.
  */
 export function scopeCoversModel(scope: string, model: string | null | undefined): boolean {
   if (!model || model.toLowerCase() === "default") return false;
-  const wanted = tokens(scope);
-  if (wanted.length === 0) return false;
   const have = new Set(tokens(model));
-  return wanted.every((token) => have.has(token));
+  return scope.split("|").some((alternative) => {
+    const wanted = tokens(alternative);
+    return wanted.length > 0 && wanted.every((token) => have.has(token));
+  });
 }
 
 /** Omit model to check all windows, or pass null to check account-wide windows only. */

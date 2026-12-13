@@ -3,10 +3,11 @@ import { mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UsageWindow } from "../shared/model";
-import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type RedeemReply, type UsageRead } from "./adapter";
+import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LimitHit, type LoginHandle, type RedeemReply, type TurnEvent, type UsageRead } from "./adapter";
 import { providerCommand } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { readJson } from "./json-file";
+import { antigravityScope, detectAntigravityLimit, detectAntigravitySignOut } from "./limits";
 import { firstUrl, run, stripAnsi } from "./process";
 
 const unsupported = "Isolated Antigravity accounts are supported on Linux.";
@@ -55,13 +56,22 @@ export function parseAntigravityUsage(output: string): UsageWindow[] {
     if (!key) continue;
     const id = `agy-${key}-${span.toLowerCase()}`;
     const resets = Date.parse(reset ?? "");
-    windows.set(id, { id, label: `${span} · ${group}`, usedPercent: 100 - left, resetsAt: Number.isFinite(resets) ? new Date(resets).toISOString() : null });
+    // A group's weekly and 5-hour windows share its scope: a full one keeps only that group's models off the account.
+    const scope = antigravityScope(group);
+    windows.set(id, {
+      id, label: `${span} · ${group}`, usedPercent: 100 - left, resetsAt: Number.isFinite(resets) ? new Date(resets).toISOString() : null,
+      ...(scope ? { scope } : {}),
+    });
   }
   return [...windows.values()];
 }
 
 export class AntigravityAdapter implements FamilyAdapter {
   readonly family = "antigravity" as const;
+  /**
+   * Each account runs agy under its own HOME, so its conversations stay in that account's folder: an
+   * agent with history carries on in a new agent on the next account (see `HAND_OFF`).
+   */
   readonly portable = false;
   readonly usageSpacingMs = 5 * 60_000;
 
@@ -118,8 +128,13 @@ export class AntigravityAdapter implements FamilyAdapter {
     return { outcome: "none", message: "Antigravity has no banked resets in ZeroSub.", left: null };
   }
 
-  detectLimit(): null { return null; }
-  detectSignOut(): null { return null; }
+  detectLimit(event: TurnEvent): LimitHit | null {
+    return detectAntigravityLimit(event);
+  }
+
+  detectSignOut(event: TurnEvent): string | null {
+    return detectAntigravitySignOut(event);
+  }
 }
 
 export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
