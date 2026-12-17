@@ -1,25 +1,46 @@
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
 import { CodexAdapter } from "./server/codex";
+import { CursorAdapter } from "./server/cursor";
+import { GrokAdapter } from "./server/grok";
+import { PiAdapter } from "./server/pi";
 import { Service, describe } from "./server/service";
 import { preferences } from "./shared/preferences";
 import {
+  addApiAccount,
+  addAzureAccount,
+  addBedrockAccount,
   cancelLogin,
   clearAccountLimit,
   getState,
   redeemReset,
   removeAccount,
   renameAccount,
+  setCodexFastUntil,
+  setQuotaCeiling,
   setAgentAccount,
+  moveBeforeLimit,
   setDefaultAccount,
+  setNextAgentAccount,
   setAccountEnabled,
   forkAgent,
+  importAccount,
+  importPiAccount,
+  setAccountProxy,
+  setAccountSessionsShared,
+  setClaudeHomesDir,
+  setPiHomesDir,
   startLogin,
   submitLoginCode,
+  updateApiAccount,
+  updateAzureAccount,
+  updateBedrockAccount,
+  detectBedrockRegion,
 } from "./shared/rpc";
 
 export default function contribute(server: PluginServerContext) {
-  const service = new Service({ claude: new ClaudeAdapter(), codex: new CodexAdapter() });
+  const service = new Service({ claude: new ClaudeAdapter(), codex: new CodexAdapter(), pi: new PiAdapter(), grok: new GrokAdapter(), cursor: new CursorAdapter(), antigravity: new AntigravityAdapter() });
 
   const settings = server.registerSettings(preferences);
   const applySettings = (state: PluginSettingsState<typeof preferences.schema>) => {
@@ -28,25 +49,39 @@ export default function contribute(server: PluginServerContext) {
   void settings.read().then(applySettings, (error: unknown) => console.error("[ZeroSub] could not read preferences", describe(error)));
   const stopSettings = settings.subscribe(applySettings);
 
-  void service.start().catch((error: unknown) => console.error("[ZeroSub] startup failed", describe(error)));
+  void service.start().catch((error: unknown) => console.error("[ZeroSub] startup failed; trying again in 30 s", describe(error)));
 
   // Never let routing break or stall an agent: on any error, or if it takes too long (Paseo fails
-  // a hook after 30s), the session simply opens on its usual login.
+  // a hook after 30s), the session simply opens on its usual login. Routing is told it was given
+  // up on, so it doesn't record an account the session never opened on.
   server.before("agent.session_open", async ({ request }, context) => {
+    const late = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => {
         console.error(`[ZeroSub] routing ${request.agentId} took too long; using the default login`);
+        late.abort();
         resolve(undefined);
       }, 15_000);
     });
     try {
-      return await Promise.race([service.onSessionOpen(request, context), deadline]);
+      return await Promise.race([service.onSessionOpen(request, context, late.signal), deadline]);
     } catch (error) {
       console.error(`[ZeroSub] could not route ${request.agentId}; using the default login`, describe(error));
       return undefined;
     } finally {
       clearTimeout(timer);
+    }
+  });
+
+  // Set the speed for an eligible new Codex agent or carry a Claude agent's mode to its first session.
+  // On error the request goes on unchanged.
+  server.before("agent.create", async ({ request }, context) => {
+    try {
+      return await service.onAgentCreate(request, context);
+    } catch (error) {
+      console.error("[ZeroSub] could not prepare a new agent's options", describe(error));
+      return undefined;
     }
   });
 
@@ -60,31 +95,73 @@ export default function contribute(server: PluginServerContext) {
       console.error(`[ZeroSub] failover for ${event.agent.id} failed`, describe(error));
     });
   });
+  // A new agent is in the next state the app reads, so its composer has its account at once.
+  server.on("agent.created", (_event, context) => {
+    service.onAgentCreated(context);
+  });
   server.on("agent.archived", (event) => {
     void service.onAgentArchived(event.agent.id).catch(() => undefined);
   });
+  // Paseo 0.11 and later say when an agent closes, though the plugin SDK's types don't list it yet.
+  // An older Paseo refuses the event; agents then keep their record until their session next opens.
+  try {
+    const lifecycle = server as unknown as { on(name: "agent.closed", handler: (event: { agent: { id: string } }) => void): unknown };
+    lifecycle.on("agent.closed", (event) => {
+      void service.onAgentClosed(event.agent.id).catch(() => undefined);
+    });
+  } catch (error) {
+    console.error("[ZeroSub] this Paseo doesn't report closed agents", describe(error));
+  }
 
-  server.handle(getState, ({ refreshUsage }, { paseo }) => service.view(paseo, refreshUsage));
-  server.handle(startLogin, ({ family, method, accountId }) => service.startLogin(family, method, accountId));
+  server.handle(getState, ({ refreshUsage, accountId }, { paseo }) => service.view(paseo, refreshUsage, accountId));
+  server.handle(startLogin, ({ family, method, accountId, proxy, shareSessions }) => service.startLogin(family, method, accountId, proxy, shareSessions));
   server.handle(submitLoginCode, ({ loginId, code }) => service.submitCode(loginId, code));
   server.handle(cancelLogin, ({ loginId }) => service.cancelLogin(loginId));
+  server.handle(setQuotaCeiling, async ({ accountId, windowId, percent }) => {
+    await service.setQuotaCeiling(accountId, windowId, percent);
+    return { ok: true as const };
+  });
+  server.handle(setCodexFastUntil, async ({ accountId, until }, { paseo }) => {
+    await service.setCodexFastUntil(paseo, accountId, until);
+    return { ok: true as const };
+  });
   server.handle(renameAccount, async ({ accountId, label }) => {
     await service.rename(accountId, label);
     return { ok: true as const };
   });
-  server.handle(removeAccount, async ({ accountId }, { paseo }) => ({
-    ok: true as const,
-    movedAgents: await service.remove(paseo, accountId),
-  }));
+  server.handle(removeAccount, async ({ accountId, signOut }, { paseo }) => {
+    const { affected, moves } = await service.remove(paseo, accountId, signOut === true);
+    return { ok: true as const, movedAgents: affected, moves };
+  });
+  server.handle(setNextAgentAccount, ({ accountId, enabled }) => service.setNextAgent(accountId, enabled));
   server.handle(setDefaultAccount, ({ accountId }, { paseo }) => service.setDefault(paseo, accountId));
   server.handle(clearAccountLimit, async ({ accountId }) => {
     await service.clearLimit(accountId);
     return { ok: true as const };
   });
   server.handle(redeemReset, ({ accountId, agentId }, { paseo }) => service.redeem(paseo, accountId, agentId));
-  server.handle(setAgentAccount, ({ agentId, accountId }, { paseo }) => service.setAgentAccount(paseo, agentId, accountId));
-  server.handle(forkAgent, ({ agentId }, { paseo }) => service.forkAgent(paseo, agentId));
+  server.handle(setAgentAccount, ({ agentId, accountId, allowLimited }, { paseo }) =>
+    service.setAgentAccount(paseo, agentId, accountId, { allowLimited: allowLimited === true }),
+  );
+  server.handle(moveBeforeLimit, ({ agentId, accountId, stopBackgroundWork }, { paseo }) => service.moveBeforeLimit(paseo, agentId, accountId, { stopBackgroundWork }));
+  server.handle(forkAgent, ({ agentId, destination }, { paseo }) => service.forkAgent(paseo, agentId, destination));
   server.handle(setAccountEnabled, ({ accountId, enabled }, { paseo }) => service.setAccountEnabled(paseo, accountId, enabled));
+  server.handle(addApiAccount, async (input) => ({ accountId: await service.addApiAccount(input) }));
+  server.handle(updateApiAccount, async ({ accountId, ...input }) => {
+    await service.updateApiAccount(accountId, input);
+    return { ok: true as const };
+  });
+  server.handle(addAzureAccount, (input) => service.addAzureAccount(input));
+  server.handle(updateAzureAccount, async ({ accountId, ...input }) => ({ ok: true as const, ...(await service.updateAzureAccount(accountId, input)) }));
+  server.handle(addBedrockAccount, (input) => service.addBedrockAccount(input));
+  server.handle(updateBedrockAccount, async ({ accountId, ...input }) => ({ ok: true as const, ...(await service.updateBedrockAccount(accountId, input)) }));
+  server.handle(detectBedrockRegion, () => service.detectBedrockRegion());
+  server.handle(setAccountProxy, async ({ accountId, proxy }) => ({ ok: true as const, proxy: await service.setProxy(accountId, proxy) }));
+  server.handle(setAccountSessionsShared, async ({ accountId, shared }) => ({ ok: true as const, shared: await service.setSessionsShared(accountId, shared) }));
+  server.handle(setClaudeHomesDir, async ({ dir }) => ({ ok: true as const, ...(await service.setClaudeHomesDir(dir)) }));
+  server.handle(importAccount, async ({ path }) => ({ accountId: await service.importAccount(path) }));
+  server.handle(setPiHomesDir, async ({ dir }) => ({ ok: true as const, ...(await service.setPiHomesDir(dir)) }));
+  server.handle(importPiAccount, async ({ path }) => ({ accountId: await service.importPiAccount(path) }));
 
   return async () => {
     stopSettings();

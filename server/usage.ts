@@ -44,7 +44,17 @@ export function mergeUsage(previous: Usage | undefined, next: Usage): Usage {
   if (!previous || previous.windows.length === 0) return next;
   if (next.windows.length === 0) return { ...previous, error: next.error };
   if (next.cached && Date.parse(next.fetchedAt) <= Date.parse(previous.fetchedAt)) return previous;
+  // A spend read can clear extra usage with null; reads without spend keep the last value.
+  if (next.extraUsage === undefined && previous.extraUsage != null) return { ...next, extraUsage: previous.extraUsage };
   return next;
+}
+
+/**
+ * A window in the reading has already reset, so its numbers are out of date. An idle account's
+ * sign-in can expire while it sits full, and only a renewed sign-in reads it again.
+ */
+export function pastReset(usage: Usage | undefined, now: number): boolean {
+  return Boolean(usage?.windows.some((window) => window.resetsAt && Date.parse(window.resetsAt) <= now));
 }
 
 function usagePath(): string {
